@@ -1,0 +1,296 @@
+//+------------------------------------------------------------------+
+//| DegenViewTrader.mq5                                              |
+//| Reports this terminal's account to Oasis and places the orders   |
+//| Oasis queues for it. Keep it on one chart of the account.        |
+//| GPL-3.0-only. https://github.com/degenview/mt5-bridge            |
+//+------------------------------------------------------------------+
+#property copyright "DegenView"
+#property link      "https://github.com/degenview/mt5-bridge"
+#property version   "1.00"
+#property description "Reports the account and places the orders queued in Oasis. Lot sizes follow"
+#property description "each symbol's step. Allow the Oasis address under Tools > Options > Expert"
+#property description "Advisors > Allow WebRequest for listed URL, then attach the EA again."
+
+#include <Trade/Trade.mqh>
+
+input string InpTradeUrl   = "https://oasischarts.vercel.app"; // Oasis address
+input string InpTradeKey   = "";     // Trade key (ocx_...), from Trading > Positions > Connect a terminal
+input int    InpPollMs     = 1000;   // Milliseconds between order checks
+input int    InpReportSec  = 5;      // Seconds between account reports
+input ulong  InpMagic      = 20260101; // Magic number on Oasis's orders
+
+#define REQUEST_MS 15000
+#define MAX_SYMBOLS 300
+#define MAX_POSITIONS 500
+
+CTrade   trade;
+datetime g_report_at = 0;
+bool     g_refused   = false;   // the key was refused: nothing more to try until the EA is attached again
+bool     g_told_allow = false;
+
+//+------------------------------------------------------------------+
+//| HTTP                                                             |
+//+------------------------------------------------------------------+
+bool Call(const string method, const string path, const string request, int &status, string &body)
+  {
+   char data[], result[];
+   string result_headers;
+   if(request != "")
+     {
+      int size = StringToCharArray(request, data, 0, WHOLE_ARRAY, CP_UTF8);
+      if(size > 0)
+         ArrayResize(data, size - 1);
+     }
+   string headers = "Authorization: Bearer " + InpTradeKey + "\r\nContent-Type: application/json\r\n";
+   ResetLastError();
+   status = WebRequest(method, InpTradeUrl + path, headers, REQUEST_MS, data, result, result_headers);
+   if(status == -1)
+     {
+      int error = GetLastError();
+      if(error == 4014 && !g_told_allow)
+        {
+         g_told_allow = true;
+         Print("DegenViewTrader: MetaTrader does not allow ", InpTradeUrl, ". Add it under Tools > Options > ",
+               "Expert Advisors > Allow WebRequest for listed URL, then attach the EA again.");
+        }
+      else if(error != 4014)
+         Print("DegenViewTrader: ", InpTradeUrl, " is not reachable (error ", error, ")");
+      return false;
+     }
+   body = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| JSON text                                                        |
+//+------------------------------------------------------------------+
+string Quoted(const string text)
+  {
+   string out = text;
+   StringReplace(out, "\\", "\\\\");
+   StringReplace(out, "\"", "\\\"");
+   return "\"" + out + "\"";
+  }
+
+string Num(const double v)
+  {
+   return DoubleToString(v, 8);
+  }
+
+string AccountReport()
+  {
+   string positions = "";
+   int total = MathMin(PositionsTotal(), MAX_POSITIONS);
+   for(int i = 0; i < total; i++)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+      string side = ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? "buy" : "sell";
+      positions += (positions == "" ? "" : ",") + "{\"ticket\":" + IntegerToString((long)ticket) +
+                   ",\"symbol\":" + Quoted(PositionGetString(POSITION_SYMBOL)) +
+                   ",\"side\":\"" + side + "\"" +
+                   ",\"volume\":" + Num(PositionGetDouble(POSITION_VOLUME)) +
+                   ",\"priceOpen\":" + Num(PositionGetDouble(POSITION_PRICE_OPEN)) +
+                   ",\"profit\":" + Num(PositionGetDouble(POSITION_PROFIT)) + "}";
+     }
+
+   string symbols = "";
+   int count = MathMin(SymbolsTotal(true), MAX_SYMBOLS);
+   for(int i = 0; i < count; i++)
+     {
+      string name = SymbolName(i, true);
+      symbols += (symbols == "" ? "" : ",") + "{\"code\":" + Quoted(name) +
+                 ",\"description\":" + Quoted(SymbolInfoString(name, SYMBOL_DESCRIPTION)) +
+                 ",\"digits\":" + IntegerToString((int)SymbolInfoInteger(name, SYMBOL_DIGITS)) +
+                 ",\"volumeMin\":" + Num(SymbolInfoDouble(name, SYMBOL_VOLUME_MIN)) +
+                 ",\"volumeStep\":" + Num(SymbolInfoDouble(name, SYMBOL_VOLUME_STEP)) +
+                 ",\"volumeMax\":" + Num(SymbolInfoDouble(name, SYMBOL_VOLUME_MAX)) +
+                 ",\"contractSize\":" + Num(SymbolInfoDouble(name, SYMBOL_TRADE_CONTRACT_SIZE)) +
+                 ",\"profitCurrency\":" + Quoted(SymbolInfoString(name, SYMBOL_CURRENCY_PROFIT)) + "}";
+     }
+
+   return "{\"login\":" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) +
+          ",\"name\":" + Quoted(AccountInfoString(ACCOUNT_NAME)) +
+          ",\"server\":" + Quoted(AccountInfoString(ACCOUNT_SERVER)) +
+          ",\"currency\":" + Quoted(AccountInfoString(ACCOUNT_CURRENCY)) +
+          ",\"balance\":" + Num(AccountInfoDouble(ACCOUNT_BALANCE)) +
+          ",\"equity\":" + Num(AccountInfoDouble(ACCOUNT_EQUITY)) +
+          ",\"marginFree\":" + Num(AccountInfoDouble(ACCOUNT_MARGIN_FREE)) +
+          ",\"openPnl\":" + Num(AccountInfoDouble(ACCOUNT_PROFIT)) +
+          ",\"positions\":[" + positions + "],\"symbols\":[" + symbols + "]}";
+  }
+
+void Report()
+  {
+   int status;
+   string body;
+   if(!Call("POST", "/api/mt5/trade/v1/account", AccountReport(), status, body))
+      return;
+   if(status == 401)
+     {
+      g_refused = true;
+      Alert("DegenViewTrader: Oasis refused the trade key. Check it in the EA's inputs.");
+     }
+   else if(status != 200)
+      Print("DegenViewTrader: the account report was refused (", status, "): ", body);
+  }
+
+//+------------------------------------------------------------------+
+//| Orders                                                           |
+//+------------------------------------------------------------------+
+// Sends the result of one order back to Oasis.
+void Answer(const string id, const bool ok, const uint retcode, const ulong ticket, const double price, const string comment)
+  {
+   string text = "{\"ok\":" + (ok ? "true" : "false") +
+                 ",\"retcode\":" + IntegerToString((long)retcode) +
+                 ",\"ticket\":" + IntegerToString((long)ticket) +
+                 ",\"price\":" + Num(price) +
+                 ",\"comment\":" + Quoted(comment) + "}";
+   int status;
+   string body;
+   Call("POST", "/api/mt5/trade/v1/orders/" + id, text, status, body);
+  }
+
+// Closes this symbol's positions, all of them, or the volume asked for on the first. True when every close went through.
+bool CloseSymbol(const string symbol, const double volume, uint &retcode, string &comment, double &price)
+  {
+   bool all = true;
+   double left = volume;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket) || PositionGetString(POSITION_SYMBOL) != symbol)
+         continue;
+      double size = PositionGetDouble(POSITION_VOLUME);
+      bool done;
+      if(volume <= 0 || left >= size)
+        {
+         done = trade.PositionClose(ticket);
+         if(volume > 0)
+            left -= size;
+        }
+      else
+        {
+         done = trade.PositionClosePartial(ticket, left);
+         left = 0;
+        }
+      retcode = trade.ResultRetcode();
+      comment = trade.ResultComment();
+      price = trade.ResultPrice();
+      if(!done)
+         all = false;
+      if(volume > 0 && left <= 0)
+         break;
+     }
+   return all;
+  }
+
+// Places one line of Oasis's queue: id|action|symbol|volume|type|price|sl|tp.
+void Execute(const string line)
+  {
+   string f[];
+   if(StringSplit(line, '|', f) != 8)
+      return;
+   string id = f[0], action = f[1], symbol = f[2], type = f[4];
+   double volume = StringToDouble(f[3]), price = StringToDouble(f[5]), sl = StringToDouble(f[6]), tp = StringToDouble(f[7]);
+   string comment = "dv:" + id;
+   trade.SetExpertMagicNumber(InpMagic);
+   trade.SetDeviationInPoints(20);
+   if(!SymbolSelect(symbol, true))
+     {
+      Answer(id, false, 0, 0, 0, "The symbol is not on this terminal.");
+      return;
+     }
+
+   bool ok = false;
+   uint retcode = 0;
+   string note = "";
+   double done_price = 0;
+   ulong ticket = 0;
+   if(action == "close")
+     {
+      ok = CloseSymbol(symbol, volume, retcode, note, done_price);
+     }
+   else
+     {
+      bool buy = (action == "buy");
+      if(type == "market")
+        {
+         ok = buy ? trade.Buy(volume, symbol, 0, sl, tp, comment) : trade.Sell(volume, symbol, 0, sl, tp, comment);
+        }
+      else if(type == "limit")
+        {
+         ok = buy ? trade.BuyLimit(volume, price, symbol, sl, tp, ORDER_TIME_GTC, 0, comment)
+                  : trade.SellLimit(volume, price, symbol, sl, tp, ORDER_TIME_GTC, 0, comment);
+        }
+      else // stop
+        {
+         ok = buy ? trade.BuyStop(volume, price, symbol, sl, tp, ORDER_TIME_GTC, 0, comment)
+                  : trade.SellStop(volume, price, symbol, sl, tp, ORDER_TIME_GTC, 0, comment);
+        }
+      retcode = trade.ResultRetcode();
+      note = trade.ResultComment();
+      done_price = trade.ResultPrice();
+      ticket = trade.ResultOrder();
+      ok = ok && (retcode == TRADE_RETCODE_DONE || retcode == TRADE_RETCODE_PLACED);
+     }
+   Answer(id, ok, retcode, ticket, done_price, note);
+  }
+
+void Poll()
+  {
+   int status;
+   string body;
+   if(!Call("GET", "/api/mt5/trade/v1/orders", "", status, body))
+      return;
+   if(status == 401)
+     {
+      g_refused = true;
+      Alert("DegenViewTrader: Oasis refused the trade key. Check it in the EA's inputs.");
+      return;
+     }
+   if(status != 200)
+      return;
+   string lines[];
+   int count = StringSplit(body, '\n', lines);
+   for(int i = 0; i < count; i++)
+     {
+      if(StringLen(lines[i]) > 0)
+         Execute(lines[i]);
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Events                                                           |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   if(StringFind(InpTradeKey, "ocx_") != 0)
+     {
+      Alert("DegenViewTrader: enter the trade key (ocx_...) in the EA's inputs.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   EventSetMillisecondTimer(MathMax(InpPollMs, 250));
+   return INIT_SUCCEEDED;
+  }
+
+void OnDeinit(const int reason)
+  {
+   EventKillTimer();
+   Comment("");
+  }
+
+void OnTimer()
+  {
+   if(g_refused)
+      return;
+   Poll();
+   if(TimeCurrent() >= g_report_at)
+     {
+      Report();
+      g_report_at = TimeCurrent() + InpReportSec;
+     }
+   Comment("DegenViewTrader\nReporting to " + InpTradeUrl);
+  }
+//+------------------------------------------------------------------+
