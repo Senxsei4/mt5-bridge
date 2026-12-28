@@ -16,6 +16,7 @@ import time
 from typing import Dict, List, Optional
 
 import degenview_mt5 as core
+import trader_install
 
 # What the "Broker clock" list shows, and the rule each entry means.
 CLOCKS = [
@@ -32,6 +33,8 @@ DEFAULTS: Dict[str, object] = {
     "symbols": "",
     "prefix": "MT5_",
     "terminal": "",
+    "oasis": "",
+    "trade_key": "",
 }
 
 
@@ -200,6 +203,8 @@ def main() -> None:
     url = tk.StringVar(value=str(values["url"]))
     prefix = tk.StringVar(value=str(values["prefix"]))
     terminal = tk.StringVar(value=str(values["terminal"]))
+    oasis = tk.StringVar(value=str(values["oasis"]))
+    trade_key = tk.StringVar(value=str(values["trade_key"]))
 
     def row(index: int, text: str) -> None:
         ttk.Label(frame, text=text).grid(row=index, column=0, sticky="w", padx=(0, 10), pady=3)
@@ -229,6 +234,17 @@ def main() -> None:
               text="Only when you run several MetaTrader 5 programs: the path of the one to use."
               ).grid(row=2, column=1, columnspan=3, sticky="w")
 
+    ttk.Label(advanced, text="Oasis address").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=(10, 0))
+    ttk.Entry(advanced, textvariable=oasis).grid(row=3, column=1, columnspan=3, sticky="ew", pady=(10, 0))
+    ttk.Label(advanced, text="Trade key").grid(row=4, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
+    ttk.Entry(advanced, textvariable=trade_key, show="•").grid(row=4, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+    ttk.Label(advanced, foreground="#555555", wraplength=460, justify="left",
+              text="From Trading > Accounts > MT5 terminals on Oasis. Then install the trader, refresh the "
+                   "Navigator in MetaTrader 5 and drag DegenViewTrader onto a chart."
+              ).grid(row=5, column=1, columnspan=3, sticky="w")
+    ttk.Button(advanced, text="Install trader", command=lambda: install_trader()
+               ).grid(row=6, column=1, columnspan=3, sticky="e", pady=(6, 0))
+
     log = tk.Text(frame, height=10, state="disabled", wrap="word", relief="flat",
                   background="#f4f4f4", font=("Consolas", 9))
     log.grid(row=7, column=0, columnspan=2, sticky="nsew")
@@ -253,7 +269,20 @@ def main() -> None:
     def current() -> Dict[str, object]:
         rule = next((r for label, r in CLOCKS if label == clock.get()), "auto")
         return {"url": url.get(), "token": token.get(), "clock": rule,
-                "symbols": symbols.get(), "prefix": prefix.get(), "terminal": terminal.get()}
+                "symbols": symbols.get(), "prefix": prefix.get(), "terminal": terminal.get(),
+                "oasis": oasis.get(), "trade_key": trade_key.get()}
+
+    def install_trader() -> None:
+        chosen = current()
+        try:
+            save(path, chosen)
+        except OSError as error:
+            add(f"Could not save settings: {error}")
+        if not chosen["trade_key"].strip():
+            add("Paste the trade key from Oasis first (Trading > Accounts > MT5 terminals).")
+        for line in trader_install.install_all(os.environ.get("APPDATA", ""), trader_install.bundled_source(),
+                                               str(chosen["oasis"]), str(chosen["trade_key"])):
+            add(line)
 
     def poll() -> None:
         worker = state["worker"]
@@ -301,6 +330,8 @@ def main() -> None:
         root.destroy()
 
     button.configure(command=toggle)
+    if str(values["trade_key"]).strip() and str(values["oasis"]).strip():
+        root.after(500, install_trader)   # keep the trader in every terminal up to date
     root.protocol("WM_DELETE_WINDOW", close)
     root.after(200, poll)
     append_log(log_path(), f"started {core.__version__}")

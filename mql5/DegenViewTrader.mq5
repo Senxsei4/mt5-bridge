@@ -13,8 +13,8 @@
 
 #include <Trade/Trade.mqh>
 
-input string InpTradeUrl   = "https://oasischarts.vercel.app"; // Oasis address
-input string InpTradeKey   = "";     // Trade key (ocx_...), from Trading > Positions > Connect a terminal
+input string InpTradeUrl   = "";     // Oasis address (blank: the DegenView bridge sets it up)
+input string InpTradeKey   = "";     // Trade key ocx_... (blank: the DegenView bridge sets it up)
 input int    InpPollMs     = 1000;   // Milliseconds between order checks
 input int    InpReportSec  = 5;      // Seconds between account reports
 input ulong  InpMagic      = 20260101; // Magic number on Oasis's orders
@@ -24,6 +24,8 @@ input ulong  InpMagic      = 20260101; // Magic number on Oasis's orders
 #define MAX_POSITIONS 500
 
 CTrade   trade;
+string   g_url = "";
+string   g_key = "";
 datetime g_report_at = 0;
 bool     g_refused   = false;   // the key was refused: nothing more to try until the EA is attached again
 bool     g_told_allow = false;
@@ -41,20 +43,20 @@ bool Call(const string method, const string path, const string request, int &sta
       if(size > 0)
          ArrayResize(data, size - 1);
      }
-   string headers = "Authorization: Bearer " + InpTradeKey + "\r\nContent-Type: application/json\r\n";
+   string headers = "Authorization: Bearer " + g_key + "\r\nContent-Type: application/json\r\n";
    ResetLastError();
-   status = WebRequest(method, InpTradeUrl + path, headers, REQUEST_MS, data, result, result_headers);
+   status = WebRequest(method, g_url + path, headers, REQUEST_MS, data, result, result_headers);
    if(status == -1)
      {
       int error = GetLastError();
       if(error == 4014 && !g_told_allow)
         {
          g_told_allow = true;
-         Print("DegenViewTrader: MetaTrader does not allow ", InpTradeUrl, ". Add it under Tools > Options > ",
+         Print("DegenViewTrader: MetaTrader does not allow ", g_url, ". Add it under Tools > Options > ",
                "Expert Advisors > Allow WebRequest for listed URL, then attach the EA again.");
         }
       else if(error != 4014)
-         Print("DegenViewTrader: ", InpTradeUrl, " is not reachable (error ", error, ")");
+         Print("DegenViewTrader: ", g_url, " is not reachable (error ", error, ")");
       return false;
      }
    body = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
@@ -264,11 +266,36 @@ void Poll()
 //+------------------------------------------------------------------+
 //| Events                                                           |
 //+------------------------------------------------------------------+
+// The address and key come from the inputs, or else from the file the DegenView bridge writes:
+// MQL5\Files\DegenView\trader.txt, the address on the first line and the key on the second.
+bool LoadConfig()
+  {
+   g_url = InpTradeUrl;
+   g_key = InpTradeKey;
+   if(g_url != "" && g_key != "")
+      return true;
+   int handle = FileOpen("DegenView\\trader.txt", FILE_READ | FILE_TXT | FILE_ANSI);
+   if(handle == INVALID_HANDLE)
+      return false;
+   string url = FileIsEnding(handle) ? "" : FileReadString(handle);
+   string key = FileIsEnding(handle) ? "" : FileReadString(handle);
+   FileClose(handle);
+   StringTrimLeft(url);
+   StringTrimRight(url);
+   StringTrimLeft(key);
+   StringTrimRight(key);
+   if(g_url == "")
+      g_url = url;
+   if(g_key == "")
+      g_key = key;
+   return true;
+  }
+
 int OnInit()
   {
-   if(StringFind(InpTradeKey, "ocx_") != 0)
+   if(!LoadConfig() || g_url == "" || StringFind(g_key, "ocx_") != 0)
      {
-      Alert("DegenViewTrader: enter the trade key (ocx_...) in the EA's inputs.");
+      Alert("DegenViewTrader: no Oasis address and trade key. Use the DegenView bridge's Install trader button.");
       return INIT_PARAMETERS_INCORRECT;
      }
    EventSetMillisecondTimer(MathMax(InpPollMs, 250));
@@ -291,6 +318,6 @@ void OnTimer()
       Report();
       g_report_at = TimeCurrent() + InpReportSec;
      }
-   Comment("DegenViewTrader\nReporting to " + InpTradeUrl);
+   Comment("DegenViewTrader\nReporting to " + g_url);
   }
 //+------------------------------------------------------------------+
