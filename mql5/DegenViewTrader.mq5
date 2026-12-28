@@ -6,7 +6,7 @@
 //+------------------------------------------------------------------+
 #property copyright "DegenView"
 #property link      "https://github.com/degenview/mt5-bridge"
-#property version   "1.00"
+#property version   "1.10"
 #property description "Reports the account and places the orders queued in Oasis. Lot sizes follow"
 #property description "each symbol's step. Allow the Oasis address under Tools > Options > Expert"
 #property description "Advisors > Allow WebRequest for listed URL, then attach the EA again."
@@ -22,6 +22,7 @@ input ulong  InpMagic      = 20260101; // Magic number on Oasis's orders
 #define REQUEST_MS 15000
 #define MAX_SYMBOLS 300
 #define MAX_POSITIONS 500
+#define EA_LEVEL 2            // what Oasis may ask of this build: 2 = stop/target changes and partial closes
 
 CTrade   trade;
 string   g_url = "";
@@ -94,6 +95,8 @@ string AccountReport()
                    ",\"side\":\"" + side + "\"" +
                    ",\"volume\":" + Num(PositionGetDouble(POSITION_VOLUME)) +
                    ",\"priceOpen\":" + Num(PositionGetDouble(POSITION_PRICE_OPEN)) +
+                   ",\"sl\":" + Num(PositionGetDouble(POSITION_SL)) +
+                   ",\"tp\":" + Num(PositionGetDouble(POSITION_TP)) +
                    ",\"profit\":" + Num(PositionGetDouble(POSITION_PROFIT)) + "}";
      }
 
@@ -112,7 +115,8 @@ string AccountReport()
                  ",\"profitCurrency\":" + Quoted(SymbolInfoString(name, SYMBOL_CURRENCY_PROFIT)) + "}";
      }
 
-   return "{\"login\":" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) +
+   return "{\"ea\":" + IntegerToString(EA_LEVEL) +
+          ",\"login\":" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) +
           ",\"name\":" + Quoted(AccountInfoString(ACCOUNT_NAME)) +
           ",\"server\":" + Quoted(AccountInfoString(ACCOUNT_SERVER)) +
           ",\"currency\":" + Quoted(AccountInfoString(ACCOUNT_CURRENCY)) +
@@ -154,19 +158,33 @@ void Answer(const string id, const bool ok, const uint retcode, const ulong tick
    Call("POST", "/api/mt5/trade/v1/orders/" + id, text, status, body);
   }
 
-// Closes this symbol's positions, all of them, or the volume asked for on the first. True when every close went through.
-bool CloseSymbol(const string symbol, const double volume, uint &retcode, string &comment, double &price)
+// Whether the selected position is on this symbol and, when a side is given ("buy" or "sell"), on that side.
+bool Matches(const string symbol, const string side)
   {
-   bool all = true;
+   if(PositionGetString(POSITION_SYMBOL) != symbol)
+      return false;
+   if(side == "")
+      return true;
+   bool buy = ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+   return buy == (side == "buy");
+  }
+
+// Closes this symbol's positions (one side when given), all of them or the volume asked for.
+// True when something matched and every close went through.
+bool CloseSymbol(const string symbol, const string side, const double volume, uint &retcode, string &comment, double &price)
+  {
+   bool all = true, found = false;
    double left = volume;
+   bool hedging = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !PositionSelectByTicket(ticket) || PositionGetString(POSITION_SYMBOL) != symbol)
+      if(ticket == 0 || !PositionSelectByTicket(ticket) || !Matches(symbol, side))
          continue;
+      found = true;
       double size = PositionGetDouble(POSITION_VOLUME);
       bool done;
-      if(volume <= 0 || left >= size)
+      if(volume <= 0 || left >= size - 0.0000001)
         {
          done = trade.PositionClose(ticket);
          if(volume > 0)
@@ -174,27 +192,63 @@ bool CloseSymbol(const string symbol, const double volume, uint &retcode, string
         }
       else
         {
-         done = trade.PositionClosePartial(ticket, left);
+         // A netting account has one position a symbol: part of it is closed by trading against it.
+         if(hedging)
+            done = trade.PositionClosePartial(ticket, left);
+         else if((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+            done = trade.Sell(left, symbol);
+         else
+            done = trade.Buy(left, symbol);
          left = 0;
         }
       retcode = trade.ResultRetcode();
       comment = trade.ResultComment();
       price = trade.ResultPrice();
-      if(!done)
+      if(!done || (retcode != TRADE_RETCODE_DONE && retcode != TRADE_RETCODE_DONE_PARTIAL && retcode != TRADE_RETCODE_PLACED))
          all = false;
-      if(volume > 0 && left <= 0)
+      if(volume > 0 && left <= 0.0000001)
          break;
      }
-   return all;
+   if(!found)
+      comment = "No open position in " + symbol + ".";
+   return all && found;
   }
 
-// Places one line of Oasis's queue: id|action|symbol|volume|type|price|sl|tp.
+// Sets the stop and target on this symbol's positions on one side. Blank leaves it, 0 removes it.
+bool ModifySymbol(const string symbol, const string side, const string sl_text, const string tp_text, uint &retcode, string &comment)
+  {
+   bool all = true, found = false;
+   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket) || !Matches(symbol, side))
+         continue;
+      found = true;
+      double sl = StringLen(sl_text) > 0 ? NormalizeDouble(StringToDouble(sl_text), digits) : PositionGetDouble(POSITION_SL);
+      double tp = StringLen(tp_text) > 0 ? NormalizeDouble(StringToDouble(tp_text), digits) : PositionGetDouble(POSITION_TP);
+      bool done = trade.PositionModify(ticket, sl, tp);
+      retcode = trade.ResultRetcode();
+      comment = trade.ResultComment();
+      if(retcode == TRADE_RETCODE_NO_CHANGES)
+         continue;
+      if(!done || retcode != TRADE_RETCODE_DONE)
+         all = false;
+     }
+   if(!found)
+      comment = "No open position in " + symbol + ".";
+   return all && found;
+  }
+
+// Places one line of Oasis's queue: id|action|symbol|volume|type|price|sl|tp, then |side for one side's positions.
 void Execute(const string line)
   {
    string f[];
-   if(StringSplit(line, '|', f) != 8)
+   int fields = StringSplit(line, '|', f);
+   if(fields != 8 && fields != 9)
       return;
    string id = f[0], action = f[1], symbol = f[2], type = f[4];
+   string side = (fields == 9) ? f[8] : "";
    double volume = StringToDouble(f[3]), price = StringToDouble(f[5]), sl = StringToDouble(f[6]), tp = StringToDouble(f[7]);
    string comment = "dv:" + id;
    trade.SetExpertMagicNumber(InpMagic);
@@ -212,9 +266,13 @@ void Execute(const string line)
    ulong ticket = 0;
    if(action == "close")
      {
-      ok = CloseSymbol(symbol, volume, retcode, note, done_price);
+      ok = CloseSymbol(symbol, side, volume, retcode, note, done_price);
      }
-   else
+   else if(action == "modify")
+     {
+      ok = ModifySymbol(symbol, side, f[6], f[7], retcode, note);
+     }
+   else if(action == "buy" || action == "sell")
      {
       bool buy = (action == "buy");
       if(type == "market")
@@ -237,6 +295,8 @@ void Execute(const string line)
       ticket = trade.ResultOrder();
       ok = ok && (retcode == TRADE_RETCODE_DONE || retcode == TRADE_RETCODE_PLACED);
      }
+   else
+      note = "This trader does not know that order. Update it.";
    Answer(id, ok, retcode, ticket, done_price, note);
   }
 
