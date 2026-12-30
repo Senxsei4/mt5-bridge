@@ -6,7 +6,7 @@
 //+------------------------------------------------------------------+
 #property copyright "DegenView"
 #property link      "https://github.com/degenview/mt5-bridge"
-#property version   "1.10"
+#property version   "1.20"
 #property description "Reports the account and places the orders queued in Oasis. Lot sizes follow"
 #property description "each symbol's step. Allow the Oasis address under Tools > Options > Expert"
 #property description "Advisors > Allow WebRequest for listed URL, then attach the EA again."
@@ -22,7 +22,9 @@ input ulong  InpMagic      = 20260101; // Magic number on Oasis's orders
 #define REQUEST_MS 15000
 #define MAX_SYMBOLS 300
 #define MAX_POSITIONS 500
-#define EA_LEVEL 2            // what Oasis may ask of this build: 2 = stop/target changes and partial closes
+#define EA_LEVEL 3            // what this build does: 2 = stop/target changes and partial closes, 3 = sends closed trades
+#define HISTORY_DAYS 30
+#define MAX_TRADES 500
 
 CTrade   trade;
 string   g_url = "";
@@ -30,6 +32,9 @@ string   g_key = "";
 datetime g_report_at = 0;
 bool     g_refused   = false;   // the key was refused: nothing more to try until the EA is attached again
 bool     g_told_allow = false;
+int      g_sent_deals = -1;     // the history last sent: how many deals, the newest one, and whose
+ulong    g_sent_last  = 0;
+long     g_sent_login = 0;
 
 //+------------------------------------------------------------------+
 //| HTTP                                                             |
@@ -140,6 +145,103 @@ void Report()
      }
    else if(status != 200)
       Print("DegenViewTrader: the account report was refused (", status, "): ", body);
+  }
+
+//+------------------------------------------------------------------+
+//| Closed trades                                                    |
+//+------------------------------------------------------------------+
+// One position's closed part as JSON, all its deals added up. Empty when nothing of it is closed.
+// `ahead` is how many seconds the broker's clock is ahead of UTC.
+string ClosedTrade(const long id, const long ahead)
+  {
+   if(!HistorySelectByPosition(id))
+      return "";
+   double in_lots = 0, in_value = 0, out_lots = 0, out_value = 0, pnl = 0;
+   string side = "", symbol = "";
+   long closed = 0;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+     {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0)
+         continue;
+      long type = HistoryDealGetInteger(deal, DEAL_TYPE);
+      pnl += HistoryDealGetDouble(deal, DEAL_PROFIT) + HistoryDealGetDouble(deal, DEAL_SWAP) +
+             HistoryDealGetDouble(deal, DEAL_COMMISSION) + HistoryDealGetDouble(deal, DEAL_FEE);
+      if(type != DEAL_TYPE_BUY && type != DEAL_TYPE_SELL)
+         continue;
+      double lots = HistoryDealGetDouble(deal, DEAL_VOLUME);
+      double value = lots * HistoryDealGetDouble(deal, DEAL_PRICE);
+      symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
+      if(HistoryDealGetInteger(deal, DEAL_ENTRY) == DEAL_ENTRY_IN)
+        {
+         if(side == "")
+            side = (type == DEAL_TYPE_BUY) ? "buy" : "sell";
+         in_lots += lots;
+         in_value += value;
+        }
+      else
+        {
+         out_lots += lots;
+         out_value += value;
+         closed = (long)MathMax(closed, HistoryDealGetInteger(deal, DEAL_TIME));
+        }
+     }
+   if(side == "" || in_lots <= 0 || out_lots <= 0)
+      return "";
+   return "{\"id\":" + IntegerToString(id) + ",\"symbol\":" + Quoted(symbol) + ",\"side\":\"" + side + "\"" +
+          ",\"volume\":" + Num(out_lots) + ",\"entry\":" + Num(in_value / in_lots) + ",\"exit\":" + Num(out_value / out_lots) +
+          ",\"pnl\":" + Num(pnl) + ",\"time\":" + IntegerToString(closed - ahead) + "}";
+  }
+
+// Sends the last days' closed trades, newest first, whenever the account's history has changed.
+void SendHistory()
+  {
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login == 0 || !HistorySelect(TimeCurrent() - HISTORY_DAYS * 86400, TimeCurrent() + 86400))
+      return;
+   int deals = HistoryDealsTotal();
+   ulong last = (deals > 0) ? HistoryDealGetTicket(deals - 1) : 0;
+   if(deals == g_sent_deals && last == g_sent_last && login == g_sent_login)
+      return;
+   long ids[];
+   int count = 0;
+   for(int i = deals - 1; i >= 0 && count < MAX_TRADES; i--)
+     {
+      ulong deal = HistoryDealGetTicket(i);
+      long id = HistoryDealGetInteger(deal, DEAL_POSITION_ID);
+      if(deal == 0 || id == 0 || HistoryDealGetInteger(deal, DEAL_ENTRY) == DEAL_ENTRY_IN)
+         continue;
+      bool had = false;
+      for(int j = 0; j < count && !had; j++)
+         had = (ids[j] == id);
+      if(had)
+         continue;
+      ArrayResize(ids, count + 1, 100);
+      ids[count++] = id;
+     }
+   // Brokers keep whole quarter hours from UTC; the two clocks may be read a moment apart.
+   long ahead = (long)MathRound((double)(TimeTradeServer() - TimeGMT()) / 900.0) * 900;
+   string trades = "";
+   for(int i = 0; i < count; i++)
+     {
+      string one = ClosedTrade(ids[i], ahead);
+      if(one != "")
+         trades += (trades == "" ? "" : ",") + one;
+     }
+   int status;
+   string body;
+   if(!Call("POST", "/api/mt5/trade/v1/history", "{\"login\":" + IntegerToString(login) +
+            ",\"currency\":" + Quoted(AccountInfoString(ACCOUNT_CURRENCY)) + ",\"trades\":[" + trades + "]}", status, body))
+      return;
+   if(status != 200)
+     {
+      Print("DegenViewTrader: the closed trades were refused (", status, "): ", body);
+      return;
+     }
+   g_sent_deals = deals;
+   g_sent_last = last;
+   g_sent_login = login;
   }
 
 //+------------------------------------------------------------------+
@@ -376,6 +478,7 @@ void OnTimer()
    if(TimeCurrent() >= g_report_at)
      {
       Report();
+      SendHistory();
       g_report_at = TimeCurrent() + InpReportSec;
      }
    Comment("DegenViewTrader\nReporting to " + g_url);
