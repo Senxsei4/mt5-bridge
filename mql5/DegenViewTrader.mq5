@@ -6,7 +6,7 @@
 //+------------------------------------------------------------------+
 #property copyright "DegenView"
 #property link      "https://github.com/degenview/mt5-bridge"
-#property version   "1.20"
+#property version   "1.30"
 #property description "Reports the account and places the orders queued in Oasis. Lot sizes follow"
 #property description "each symbol's step. Allow the Oasis address under Tools > Options > Expert"
 #property description "Advisors > Allow WebRequest for listed URL, then attach the EA again."
@@ -22,7 +22,7 @@ input ulong  InpMagic      = 20260101; // Magic number on Oasis's orders
 #define REQUEST_MS 15000
 #define MAX_SYMBOLS 300
 #define MAX_POSITIONS 500
-#define EA_LEVEL 3            // what this build does: 2 = stop/target changes and partial closes, 3 = sends closed trades
+#define EA_LEVEL 4            // what this build does: 2 = stop/target changes and partial closes, 3 = sends closed trades, 4 = reports pending orders
 #define HISTORY_DAYS 30
 #define MAX_TRADES 500
 
@@ -105,6 +105,28 @@ string AccountReport()
                    ",\"profit\":" + Num(PositionGetDouble(POSITION_PROFIT)) + "}";
      }
 
+   string pending = "";
+   int waiting = MathMin(OrdersTotal(), MAX_POSITIONS);
+   for(int i = 0; i < waiting; i++)
+     {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0)
+         continue;
+      ENUM_ORDER_TYPE type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      bool limit = (type == ORDER_TYPE_BUY_LIMIT || type == ORDER_TYPE_SELL_LIMIT);
+      bool stop = (type == ORDER_TYPE_BUY_STOP || type == ORDER_TYPE_SELL_STOP ||
+                   type == ORDER_TYPE_BUY_STOP_LIMIT || type == ORDER_TYPE_SELL_STOP_LIMIT);
+      if(!limit && !stop)
+         continue;
+      bool buy = (type == ORDER_TYPE_BUY_LIMIT || type == ORDER_TYPE_BUY_STOP || type == ORDER_TYPE_BUY_STOP_LIMIT);
+      pending += (pending == "" ? "" : ",") + "{\"ticket\":" + IntegerToString((long)ticket) +
+                 ",\"symbol\":" + Quoted(OrderGetString(ORDER_SYMBOL)) +
+                 ",\"side\":\"" + (buy ? "buy" : "sell") + "\"" +
+                 ",\"type\":\"" + (limit ? "limit" : "stop") + "\"" +
+                 ",\"volume\":" + Num(OrderGetDouble(ORDER_VOLUME_CURRENT)) +
+                 ",\"price\":" + Num(OrderGetDouble(ORDER_PRICE_OPEN)) + "}";
+     }
+
    string symbols = "";
    int count = MathMin(SymbolsTotal(true), MAX_SYMBOLS);
    for(int i = 0; i < count; i++)
@@ -129,7 +151,7 @@ string AccountReport()
           ",\"equity\":" + Num(AccountInfoDouble(ACCOUNT_EQUITY)) +
           ",\"marginFree\":" + Num(AccountInfoDouble(ACCOUNT_MARGIN_FREE)) +
           ",\"openPnl\":" + Num(AccountInfoDouble(ACCOUNT_PROFIT)) +
-          ",\"positions\":[" + positions + "],\"symbols\":[" + symbols + "]}";
+          ",\"positions\":[" + positions + "],\"pending\":[" + pending + "],\"symbols\":[" + symbols + "]}";
   }
 
 void Report()
